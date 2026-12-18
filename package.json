@@ -1,0 +1,42 @@
+{
+  "name": "local-pdf-to-excel",
+  "version": "1.0.0",
+  "description": "Zero-dependency 2D coordinate PDF table reconstruction and native OOXML .xlsx writer for JavaScript. Browser and Node.js 18+.",
+  "type": "module",
+  "main": "./engine.js",
+  "exports": {
+    ".": "./engine.js"
+  },
+  "files": [
+    "engine.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "pdf",
+    "pdf-to-excel",
+    "pdf-table-extraction",
+    "bank-statement",
+    "xlsx",
+    "ooxml",
+    "csv",
+    "quickbooks",
+    "xero",
+    "zero-dependency",
+    "zero-upload"
+  ],
+  "license": "MIT",
+  "author": "applecore2002-sketch",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/applecore2002-sketch/local-pdf-to-excel.git"
+  },
+  "bugs": {
+    "url": "https://github.com/applecore2002-sketch/local-pdf-to-excel/issues"
+  },
+  "homepage": "https://uselocafact.com/pdf-to-excel",
+  "dependencies": {}
+}
