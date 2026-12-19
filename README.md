@@ -75,7 +75,8 @@ await writeFile('statement-quickbooks.csv', buildCsvString(qb[0], qb.slice(1)));
 | --- | --- |
 | `reconstructTablesFromPages(pages, opts)` | 2D coordinate row/column clustering + multi-page header stripping |
 | `parseAccountingNumber(str)` | Parses `$1,234.56`, `(450.00)`, `1,200.00 DR/CR` into signed numbers (`null` if non-numeric) |
-| `toAccountingRows(headers, rows)` | Maps extracted tables to 3-column QuickBooks / Xero `['Date', 'Description', 'Amount']` |
+| `analyzeStatementTransactions(headers, rows)` | Classifies verified transactions vs `needsReview` rows, computes inflows/outflows/net, flags suspected duplicates without auto-deleting, and reconciles balances only when opening & closing exist |
+| `toAccountingRows(headers, rows)` | Maps verified transactions to 3-column QuickBooks / Xero `['Date', 'Description', 'Amount']` with zero leaked header rows |
 | `buildCsvString(headers, rows)` | RFC-4180 CSV with UTF-8 BOM |
 | `buildXlsxUint8Array(sheets)` | Native OOXML `.xlsx` via pure-JS PKZIP 2.0 + IEEE CRC-32 |
 | `buildSampleBankStatementPdfBytes()` | Generates a valid 2-page `%PDF-1.4` test bank statement |
@@ -95,9 +96,9 @@ Prefer a ready-to-use UI with visual row/column tuning sliders and 1-click sampl
 
 **<https://uselocafact.com/pdf-to-excel>**
 
-- **Free**: Instant full preview + first 15 rows `.xlsx`/`.csv` download (zero signup)
-- **Unlimited Pass**: **$12 one-time** (no subscription)
-- **Bookkeeper Pro**: **$29 / month**
+- **Free**: Instant local verification + first 15 verified rows `.xlsx`/`.csv` download (zero signup)
+- **Unlimited Export Pass**: **$19 one-time (current version)** (no recurring subscription)
+- **Bookkeeper Pro**: **$29 / month (subscription)**
 
 ---
 
