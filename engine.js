@@ -110,6 +110,10 @@ export function parseAccountingNumber(cell) {
   if (!s || !/\d/.test(s)) return null;
   if (/[A-Za-z]/.test(s)) return null;
 
+  // PDF-GUARD: Reject ambiguous non-zero dot-grouped thousands (e.g. "1.234", "-10.000", "€1.234")
+  // so they are never silently scaled down 1000x; preserve leading-zero decimals like "0.125".
+  if (/^[1-9]\d{0,2}\.\d{3}$/.test(s)) return null;
+
   const grouped = /^\d{1,3}(,\d{3})+(\.\d+)?$/;
   const plain = /^\d+(\.\d+)?$/;
   const leadingDot = /^\.\d+$/;
@@ -335,11 +339,13 @@ export function reconstructTablesFromPages(pages, options) {
     const page = inputPages[p] || {};
     const rows = buildPageRows(page, opts.rowTolerance);
     const rowCells = rows.map((r) => segmentRow(r, gapThreshold));
+    const multiCells = rowCells.filter((rc) => rc.length >= 2).reduce((acc, rc) => acc.concat(rc), []);
+    const allRowCells = rowCells.reduce((acc, rc) => acc.concat(rc), []);
     pageData.push({
       pageNum: Number.isFinite(page.pageNum) ? page.pageNum : p + 1,
       rows,
       rowCells,
-      cells: rowCells.reduce((acc, rc) => acc.concat(rc), [])
+      cells: multiCells.length ? multiCells : allRowCells
     });
   }
 
@@ -386,6 +392,13 @@ export function reconstructTablesFromPages(pages, options) {
   if (!headers) headers = new Array(colCount).fill('').map((_, i) => `Column ${i + 1}`);
 
   const headerKey = rowKey(headers);
+  const descColIdx = headers.findIndex((h) =>
+    /(description|payee|memo|details|narration|particulars|reference|merchant|vendor|narrative)/i.test(
+      String(h || '')
+    )
+  );
+  const PRE_HEADER_BANNER_RE =
+    /\b(bank|credit\s+union|statement|checking\s+account|savings\s+account|statement\s+period|account\s+number|page\s+\d+)\b/i;
   const rows = [];
   const pageSummaries = [];
 
@@ -393,6 +406,7 @@ export function reconstructTablesFromPages(pages, options) {
     const rowsOnPage = pageRows[i];
     let skippedHeader = false;
     let start = 0;
+    const preHeaderContinuations = [];
 
     if (i === 0) {
       start = headerRowIdx + 1;
@@ -402,13 +416,35 @@ export function reconstructTablesFromPages(pages, options) {
         const candidate = rowsOnPage[k];
         if (rowKey(candidate) === headerKey || rowSimilarity(candidate, headers) >= 0.8) {
           skippedHeader = true;
+          // Preserve genuine wrapped description continuations that spilled above page 2+'s repeated header
+          if (descColIdx >= 0) {
+            for (let j = 0; j < k; j++) {
+              const preRow = rowsOnPage[j];
+              const descText = cleanText(preRow[descColIdx]);
+              if (!descText) continue;
+              const otherCellsEmpty = preRow.every((cell, c) => c === descColIdx || cleanText(cell) === '');
+              if (!otherCellsEmpty) continue;
+              if (
+                isPageMarkerRow(preRow) ||
+                SUMMARY_OR_BANNER_RE.test(descText) ||
+                OPENING_BALANCE_RE.test(descText) ||
+                CLOSING_BALANCE_RE.test(descText) ||
+                PRE_HEADER_BANNER_RE.test(descText) ||
+                parseDateish(descText) ||
+                parseAccountingNumber(descText) !== null
+              ) {
+                continue;
+              }
+              preHeaderContinuations.push(preRow);
+            }
+          }
           start = k + 1;
           break;
         }
       }
     }
 
-    const kept = rowsOnPage.slice(start);
+    const kept = [...preHeaderContinuations, ...rowsOnPage.slice(start)];
     for (const row of kept) {
       if (row.every((c) => cleanText(c) === '')) continue;
       if (
@@ -540,8 +576,10 @@ function extractBalanceCentsFromRow(cells) {
       if (n !== null && Number.isFinite(n)) return Math.round(n * 100);
     }
   }
-  const m = joined.match(/:\s*(\(?[-+$€£¥]?\s*\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\)?(?:\s*(?:CR|DR))?)/i)
-    || joined.match(/(\(?[-+$€£¥]?\s*\d{1,3}(?:,\d{3})+(?:\.\d{2})\)?|\(?[-+$€£¥]?\s*\d+\.\d{2}\)?)(?:\s*(?:CR|DR))?\s*$/i);
+  // Match full trailing numeric token without truncating 3-decimal dot-thousands (e.g. "10.000" -> must NOT truncate to "10.00")
+  const m =
+    joined.match(/:\s*(\(?[-+$€£¥₹₽¢]?\s*\d[\d.,]*\)?(?:\s*(?:CR|DR))?)(?![\d.,])/i) ||
+    joined.match(/(\(?[-+$€£¥₹₽¢]?\s*\d[\d.,]*\)?(?:\s*(?:CR|DR))?)\s*$/i);
   if (m) {
     const n = parseAccountingNumber(m[1]);
     if (n !== null && Number.isFinite(n)) return Math.round(n * 100);
@@ -728,11 +766,15 @@ export function analyzeStatementTransactions(headers, rows) {
       }
     }
 
-    // 5. Determine signed amount & check ambiguity
+    // 5. Determine signed amount & check ambiguity (non-empty unparseable side MUST take priority over opposite zero/non-zero)
     let amount = null;
     let ambiguousReason = '';
     if (debitCol >= 0 || creditCol >= 0) {
-      if (parsedDebit !== null && parsedDebit !== 0 && parsedCredit !== null && parsedCredit !== 0) {
+      const debitUnparseable = Boolean(rawDebit) && parsedDebit === null;
+      const creditUnparseable = Boolean(rawCredit) && parsedCredit === null;
+      if (debitUnparseable || creditUnparseable) {
+        ambiguousReason = 'Ambiguous or unparseable debit/credit amount (US 1,234.56 format required)';
+      } else if (parsedDebit !== null && parsedDebit !== 0 && parsedCredit !== null && parsedCredit !== 0) {
         ambiguousReason = 'Both debit and credit columns contain non-zero values';
       } else if (parsedDebit !== null && parsedDebit !== 0) {
         amount = -Math.abs(parsedDebit);
@@ -740,14 +782,12 @@ export function analyzeStatementTransactions(headers, rows) {
         amount = Math.abs(parsedCredit);
       } else if (parsedDebit === 0 || parsedCredit === 0) {
         amount = 0;
-      } else if (rawDebit || rawCredit) {
-        ambiguousReason = 'Unparseable debit/credit amount';
       }
     } else if (amountCol >= 0) {
       if (parsedAmount !== null) {
         amount = parsedAmount;
       } else if (rawAmount) {
-        ambiguousReason = 'Unparseable amount cell';
+        ambiguousReason = 'Ambiguous or unparseable amount cell (US 1,234.56 format required)';
       }
     }
 
@@ -819,7 +859,7 @@ export function analyzeStatementTransactions(headers, rows) {
   const netCents = inflowsCents + outflowsCents;
   const hasBothBalances = openingCents !== null && closingCents !== null;
   const diffCents = hasBothBalances ? (openingCents + netCents) - closingCents : null;
-  const reconciled = hasBothBalances && Math.abs(diffCents) <= 1;
+  const reconciled = hasBothBalances && diffCents === 0;
 
   return {
     validTransactions,
@@ -1408,5 +1448,187 @@ export function buildSampleBankStatementPdfBytes() {
   }
   pdf += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
 
+  return encodeUtf8(pdf);
+}
+
+let cachedBuiltInSampleBytes = null;
+
+/**
+ * Detects whether a user-dropped PDF is actually a re-dropped copy of the built-in
+ * demo sample statement (even if renamed), so demo re-uploads never pollute real_pdf_drop
+ * or user_over_limit_ready funnel counts.
+ */
+export function isBuiltInSampleStatement(fileName, pdfBytes, pages) {
+  if (pdfBytes && pdfBytes.length) {
+    if (!cachedBuiltInSampleBytes) cachedBuiltInSampleBytes = buildSampleBankStatementPdfBytes();
+    if (pdfBytes.length === cachedBuiltInSampleBytes.length) {
+      let exact = true;
+      for (let i = 0; i < pdfBytes.length; i++) {
+        if (pdfBytes[i] !== cachedBuiltInSampleBytes[i]) {
+          exact = false;
+          break;
+        }
+      }
+      if (exact) return true;
+    }
+  }
+  if (Array.isArray(pages) && pages.length) {
+    const allText = pages
+      .flatMap((p) => (Array.isArray(p.items) ? p.items.map((it) => String(it.str || '')) : []))
+      .join(' ');
+    if (
+      (allText.includes('FIRST MERIDIAN BANK') &&
+        allText.includes('LocaFact Demo Company LLC') &&
+        allText.includes('Generated by LocaFact sample data')) ||
+      (allText.includes('NORTHSTAR BUSINESS BANK') &&
+        allText.includes('LocaFact Wrapped Proof Pack'))
+    ) {
+      return true;
+    }
+  }
+  const lower = String(fileName || '').trim().toLowerCase();
+  return (
+    lower === 'sample-business-bank-statement.pdf' ||
+    lower === 'proof-wrapped-2page-statement.pdf' ||
+    lower === 'proof-1cent-mismatch-statement.pdf'
+  );
+}
+
+const WRAPPED_PROOF_TRANSACTIONS = [
+  ['05/01/2025', 'STRIPE MERCHANT PAYOUT', 'SETTLEMENT BATCH #40812', 'C', 650.0],
+  ['05/02/2025', 'GUSTO PAYROLL DEBIT', '', 'D', 420.0],
+  ['05/04/2025', 'AMAZON WEB SERVICES', 'US-EAST-1 CLOUD BILLING MAY', 'D', 145.5],
+  ['05/05/2025', 'CLIENT ACH NORTHWIND LLC', '', 'C', 400.0],
+  ['05/07/2025', 'QUICKBOOKS ONLINE SUB', '', 'D', 85.0],
+  ['05/08/2025', 'UPS SHIPPING LABEL', '', 'D', 34.5],
+  ['05/10/2025', 'VERIZON BUSINESS FIBER', '', 'D', 110.0],
+  ['05/11/2025', 'SHOPIFY PAYOUT DEPOSIT', '', 'C', 325.0],
+  ['05/12/2025', 'GOOGLE WORKSPACE BILLING', '', 'D', 72.0],
+  ['05/13/2025', 'HARBOR LOGISTICS WIRE', 'INV #99104 FREIGHT CLEARANCE', 'D', 245.5],
+  ['05/14/2025', 'CLOUDHOST INC RENEWAL', '', 'D', 189.0],
+  ['05/14/2025', 'CLOUDHOST INC RENEWAL', '', 'D', 189.0],
+  ['05/16/2025', 'PAYPAL TRANSFER IN', '', 'C', 275.0],
+  ['05/18/2025', 'FIGMA TEAM LICENSE', '', 'D', 45.0],
+  ['05/20/2025', 'CLIENT RETAINER ACME STUDIO', 'PHASE 2 MILESTONE INVOICE 204', 'C', 500.0],
+  ['05/22/2025', 'OFFICE DEPOT SUPPLIES', '', 'D', 92.5],
+  ['05/24/2025', 'COMMERCIAL LIABILITY INS', '', 'D', 210.0],
+  ['05/26/2025', 'STRIPE MERCHANT PAYOUT', '', 'C', 300.0],
+  ['05/28/2025', 'LEGAL FILING FEE', '', 'D', 127.0],
+  ['05/30/2025', 'ACCOUNTING ADVISORY FEE', '', 'D', 110.0],
+];
+
+/**
+ * Generates an independent 2-page, 20-transaction synthetic proof statement with
+ * wrapped 2-line descriptions (including a cross-page wrap), same-day same-amount
+ * legitimate duplicates, and exact Opening ($1,000.00) -> Closing ($1,375.00) balances.
+ * Pass `{ offByOneCent: true }` to produce a $0.01 failure-boundary sample ($1,375.01).
+ */
+export function buildWrappedProofStatementPdfBytes({ offByOneCent = false } = {}) {
+  let balance = 1000.0;
+  const entries = WRAPPED_PROOF_TRANSACTIONS.map(([date, desc, wrap, type, amount]) => {
+    balance = Math.round((balance + (type === 'C' ? amount : -amount)) * 100) / 100;
+    return { date, desc, wrap, type, amount, balance };
+  });
+
+  const colX = { date: 50, desc: 125, debit: 375, credit: 440, balance: 510 };
+  const headerRow = [
+    [colX.date, 'Date'],
+    [colX.desc, 'Description'],
+    [colX.debit, 'Debit'],
+    [colX.credit, 'Credit'],
+    [colX.balance, 'Balance'],
+  ];
+
+  const pageSlices = [entries.slice(0, 10), entries.slice(10, 20)];
+  const streams = [];
+  for (let p = 0; p < 2; p++) {
+    const ops = [];
+    const text = (x, y, size, str) => {
+      ops.push(`BT /F1 ${size} Tf 1 0 0 1 ${x} ${y} Tm (${pdfEscapeText(str)}) Tj ET`);
+    };
+
+    text(50, 748, 15, 'NORTHSTAR BUSINESS BANK');
+    text(50, 730, 11, 'Business Checking Statement');
+    text(50, 712, 9, 'Account Number: ****-8820    Statement Period: 05/01/2025 - 05/31/2025');
+    text(390, 748, 9, 'Northstar Demo Client LLC');
+
+    // Cross-page wrapped continuation from tx #10 intentionally placed above page 2 header
+    if (p === 1 && entries[9].wrap) {
+      text(colX.desc, 698, 9, entries[9].wrap);
+    }
+
+    headerRow.forEach(([x, label]) => text(x, 680, 9, label));
+    ops.push('0.5 w 50 672 m 572 672 l S');
+
+    let y = 656;
+    if (p === 0) {
+      text(colX.desc, y, 9, 'Beginning Balance:');
+      text(colX.balance, y, 9, '1,000.00');
+      y -= 22;
+    }
+
+    for (let idx = 0; idx < pageSlices[p].length; idx++) {
+      const e = pageSlices[p][idx];
+      text(colX.date, y, 9, e.date);
+      text(colX.desc, y, 9, e.desc);
+      if (e.type === 'D') text(colX.debit, y, 9, money(e.amount));
+      else text(colX.credit, y, 9, money(e.amount));
+      text(colX.balance, y, 9, money(e.balance));
+      y -= 18;
+      // Same-page wrapped continuation (except tx #10 which intentionally wraps to page 2)
+      const isCrossPageWrap = p === 0 && idx === 9;
+      if (e.wrap && !isCrossPageWrap) {
+        text(colX.desc, y, 9, e.wrap);
+        y -= 18;
+      }
+      y -= 6;
+    }
+
+    if (p === 1) {
+      const shownEnding = offByOneCent ? Math.round((balance + 0.01) * 100) / 100 : balance;
+      ops.push('0.5 w 50 ' + (y + 10) + ' m 572 ' + (y + 10) + ' l S');
+      text(colX.desc, y - 6, 9, 'Ending Balance:');
+      text(colX.balance, y - 6, 9, money(shownEnding));
+    }
+
+    text(50, 42, 8, `Page ${p + 1} of 2`);
+    text(390, 42, 8, 'LocaFact Wrapped Proof Pack');
+    streams.push(ops.join('\n'));
+  }
+
+  const objects = [];
+  const add = (body) => {
+    objects.push(body);
+    return objects.length;
+  };
+  const catalogId = add('<< /Type /Catalog /Pages 2 0 R >>');
+  const pagesId = add('');
+  const fontId = add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const pageIds = [];
+  for (let p = 0; p < 2; p++) {
+    const content = streams[p];
+    const contentId = add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+    pageIds.push(
+      add(
+        `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 612 792] ` +
+          `/Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`
+      )
+    );
+  }
+  objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count 2 >>`;
+
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((body, i) => {
+    offsets.push(pdf.length);
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xrefOffset = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n`;
+  pdf += '0000000000 65535 f \n';
+  for (let i = 1; i <= objects.length; i++) {
+    pdf += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
   return encodeUtf8(pdf);
 }

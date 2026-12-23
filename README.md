@@ -23,7 +23,7 @@ Most "PDF to Excel" tools force you to upload private financial statements to a 
 
 - **Zero upload** — runs 100% locally in your browser or Node.js process.
 - **Zero npm dependencies** — `dependencies: {}`.
-- **Accounting-aware numbers** — `$1,234.56`, `(450.00)`, `1,200.00 DR`, `1,200.00 CR` normalize cleanly into real signed numbers.
+- **Accounting-aware numbers & strict reconciliation** — US `$1,234.56`, `(450.00)`, `1,200.00 DR`, `1,200.00 CR` normalize cleanly into real signed numbers, while ambiguous locale amounts (`1.234`, `50,00`) and unverified split debit/credit rows are isolated to `needsReview` instead of silently guessed.
 - **Native `.xlsx`** — valid OOXML Excel 2007+ workbook (multi-sheet supported) plus RFC-4180 UTF-8 BOM CSV.
 
 ---
@@ -85,7 +85,8 @@ await writeFile('statement-quickbooks.csv', buildCsvString(qb[0], qb.slice(1)));
 
 ## Honest limitations
 
-- **Text-layer PDFs only.** Works on digitally exported bank statements (Chase, BofA, Amex, Stripe, PayPal, QuickBooks, vendor invoices). **Scanned image-only PDFs require OCR first.**
+- **Text-layer PDFs only.** Works on digitally exported bank statements (Chase, BofA, Amex, Wells Fargo, Citi, Capital One, US Bank, Stripe, PayPal, QuickBooks, vendor invoices). **Scanned image-only PDFs require OCR first.**
+- **US number format (`1,234.56`) for auto-reconciliation (`PDF-GUARD v1.1`).** Ambiguous dot-thousands (`1.234`) and European decimal-comma (`50,00`) amounts are preserved as raw strings (`inlineStr` in `.xlsx`) and routed to `needsReview` so QuickBooks/Xero imports are never corrupted by silent locale guessing.
 - **Bring your own PDF text extractor** (e.g., `pdf.js`) — `engine.js` consumes extracted text coordinates and writes `.xlsx`/`.csv`.
 
 ---
@@ -96,7 +97,7 @@ Prefer a ready-to-use UI with visual row/column tuning sliders and 1-click sampl
 
 **<https://uselocafact.com/pdf-to-excel>**
 
-- **Free**: Instant local verification + first 15 verified rows `.xlsx`/`.csv` download (zero signup)
+- **Free**: Full local balance check & table preview on-screen + first 15 verified rows `.xlsx`/`.csv` download (zero signup)
 - **Unlimited Export Pass**: **$19 one-time (current version)** (no recurring subscription)
 - **Bookkeeper Pro**: **$29 / month (subscription)**
 
